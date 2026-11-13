@@ -11,6 +11,9 @@ require "ISUI/ISModalDialog"
 require "ISUI/ISScrollingListBox"
 require "ISUI/ISTextBox"
 require "ISUI/ISTextEntryBox"
+require "ISUI/ISPanelJoypad"
+require "ISUI/ISRichTextPanel"
+require "ISUI/ISTickBox"
 
 SaveSlots = SaveSlots or {}
 
@@ -37,14 +40,25 @@ local backupNotifyOption = options:addTickBox("autoBackupNotify", getText("UI_Sa
     getText("UI_SaveSlots_AutoBackupNotify_tooltip"))
 local backupWarnOption = options:addTickBox("autoBackupWarn", getText("UI_SaveSlots_AutoBackupWarn"), true,
     getText("UI_SaveSlots_AutoBackupWarn_tooltip"))
--- Copies the world in the background while playing (experimental, off until it has proved itself).
-local smoothOption = options:addTickBox("smoothSave", getText("UI_SaveSlots_SmoothOption"), false,
+-- The save status as text above the character's head (as before 1.6), not the bar.
+local headOption = options:addTickBox("statusAboveHead", getText("UI_SaveSlots_HeadOption"), false,
+    getText("UI_SaveSlots_HeadOption_tooltip"))
+-- Copies the world in the background while playing. On by default since 1.6.0; a new
+-- id ("smoothSave" was off by default) so players who never touched it get it on too.
+local smoothOption = options:addTickBox("smoothSaveOn", getText("UI_SaveSlots_SmoothOption"), true,
     getText("UI_SaveSlots_SmoothOption_tooltip"))
 -- A tick box as well as the path: the game does not keep an emptied text box.
 local folderOnOption = options:addTickBox("useSaveFolder", getText("UI_SaveSlots_UseFolderOption"), false,
     getText("UI_SaveSlots_UseFolderOption_tooltip"))
 local folderOption = options:addTextEntry("saveFolder", getText("UI_SaveSlots_FolderOption"), "",
     getText("UI_SaveSlots_FolderOption_tooltip"))
+
+--- The world's sandbox option "Sleep Save only": the only saves are made when the
+--- character falls asleep. No Save As, no F6, no Auto Backup. Set when the world
+--- is created.
+local function sleepOnly()
+    return SandboxVars ~= nil and SandboxVars.SaveSlots ~= nil and SandboxVars.SaveSlots.SleepSaveOnly == true
+end
 
 -- The one slot that is overwritten each time the character falls asleep, and
 -- the rotating auto backups ("Auto Backup 1", "Auto Backup 2", ...). Fixed
@@ -90,11 +104,12 @@ local HUD_COLORS = {
 }
 local HUD_BAR_HGT = 4
 
--- The game's own picture of Spiffo the builder (referenced, not copied), shown
--- beside the bar. It is a still picture, so it is moved in code: the hammer is
--- raised slowly and brought down fast, once every 0.7 seconds, while saving.
+-- The game's own picture of Spiffo the builder (referenced, not copied), shown at
+-- the left of the bar when a save is done. Its room is kept in every state (but
+-- errors), so the bar is the same size while saving and when done.
 local MASCOT_FILE = "media/ui/spiffoBuilder.png"
 local MASCOT_HGT = 44
+local MASCOT_SLOT = 56   -- width kept for it, whatever the picture's own size
 local mascotTexture = nil
 
 local function mascot()
@@ -107,12 +122,11 @@ end
 function SaveSlotsHud:new()
     local o = ISPanel.new(self, 0, 0, 100, mascot() and (MASCOT_HGT + 12) or (FONT_HGT_SMALL + 20))
     o.backgroundColor = { r = 0, g = 0, b = 0, a = 0.72 }
-    o.borderColor = { r = 0.5, g = 0.5, b = 0.5, a = 0.8 }
+    o.borderColor = { r = 0, g = 0, b = 0, a = 0 }   -- no frame around it
     o.moveWithMouse = false
     return o
 end
 
---- Height of the picture at this moment: up to 6 pixels up, and a little flatter when it comes down.
 local hudClock = nil
 
 --- Where we are in a repeating cycle, 0 to under 1. The time is counted from when
@@ -127,15 +141,10 @@ local function phase(period)
     return p
 end
 
-local function mascotBeat(kind)
-    if kind == "done" then return 0, 1 end
-    local p = phase(kind == "warn" and 1400 or 700)
-    if p < 0.7 then
-        return -6 * (p / 0.7), 1                     -- raising
-    end
-    local down = (p - 0.7) / 0.3                     -- coming down fast, then a squash on the hit
-    return -6 * (1 - down), 1 - 0.08 * math.sin(down * math.pi)
-end
+-- The bar never fills faster than this (milliseconds for the whole bar), so a quick
+-- copy can still be seen filling. The save itself is not held back: only the
+-- picture of it, and "done" is shown once the bar has filled.
+local FILL_MS = 700
 
 --- The text cut to fit the width, with "..." when it had to be shortened.
 local function fitText(text, maxWidth)
@@ -152,7 +161,35 @@ function SaveSlotsHud:prerender()
         self:setVisible(false)
         return
     end
-    if self.hideAt and getTimestampMs() >= self.hideAt then
+    local now = getTimestampMs()
+    local dt = self.drawnAt and (now - self.drawnAt) or 0
+    self.drawnAt = now
+    dt = math.max(0, math.min(dt, 100))
+    -- While saving with a known progress, the bar fills at a pace that can be seen.
+    if self.kind == "saving" then
+        local target
+        if self.finishing then
+            target = 1
+        elseif self.fraction then
+            target = self.fraction
+        else
+            -- Progress not known (a normal save): the bar creeps towards 90% and
+            -- jumps to full when the save is over.
+            self.since = (self.since or 0) + dt
+            target = 0.9 * (1 - math.exp(-self.since / 2500))
+        end
+        local shown = self.shown or 0
+        if shown < target then shown = math.min(target, shown + dt / FILL_MS) end
+        self.shown = shown
+    end
+    if self.finishing and (self.shown or 0) >= 1 then
+        -- The bar has filled: now it can say it is done.
+        local nextState = self.finishing
+        self.finishing = nil
+        self.kind, self.label, self.fraction = nextState.kind, nextState.label, nextState.fraction
+        self.hideAt = nextState.holdMs and (now + nextState.holdMs) or nil
+    end
+    if self.hideAt and now >= self.hideAt then
         self.kind = nil
         self:setVisible(false)
         return
@@ -160,23 +197,43 @@ function SaveSlotsHud:prerender()
     ISPanel.prerender(self)
     local c = HUD_COLORS[self.kind]
     local barY = self.height - HUD_BAR_HGT - 4
-    -- Room for the picture on the left (not for errors).
+    -- Room for the picture on the left: the same in every state, so the bar keeps its size.
     local left = PAD
     local tex = self.kind ~= "error" and mascot() or nil
     if tex then
-        local h = MASCOT_HGT
-        local w = math.floor(h * tex:getWidth() / math.max(1, tex:getHeight()))
-        local lift, squash = mascotBeat(self.kind)
-        -- Whole pixels: the picture was seen only while it stood still (fractions are suspect).
-        local drawH = math.floor(h * squash + 0.5)
-        local y = math.floor((self.height - h) / 2 + lift + (h - drawH) + 0.5)
-        y = math.max(0, math.min(self.height - 1, y))   -- never off the bar
-        self:drawTextureScaled(tex, PAD, y, w, drawH, 1, 1, 1, 1)
-        left = PAD + w + PAD
+        left = PAD + MASCOT_SLOT + PAD
+        -- The picture itself is only shown when the save is done.
+        local tw, th = tex:getWidth(), tex:getHeight()
+        if self.kind == "done" then
+            self.doneAt = self.doneAt or now
+        else
+            self.doneAt = nil
+        end
+        if self.kind == "done" and tw > 0 and th > 0 then
+            -- It pops up (grows a little past its size and settles), then hops once.
+            local ms = now - self.doneAt
+            local scale, alpha, hop = 1, 1, 0
+            if ms < 400 then
+                local t = ms / 400 - 1
+                scale = 1 + 2.70158 * t * t * t + 1.70158 * t * t
+                alpha = math.min(1, ms / 200)
+            elseif ms < 900 then
+                hop = math.floor(math.sin(math.pi * (ms - 400) / 500) * 6 + 0.5)
+            end
+            local h = math.floor(MASCOT_HGT * math.max(0, scale) + 0.5)
+            local w = math.floor(math.min(MASCOT_SLOT, MASCOT_HGT * tw / th) * math.max(0, scale) + 0.5)
+            if w > 0 and h > 0 then
+                self:drawTextureScaled(tex, PAD + math.floor((MASCOT_SLOT - w) / 2),
+                        math.floor((self.height - h) / 2) - hop, w, h, alpha, 1, 1, 1)
+            end
+        end
     end
     local barW = self.width - left - PAD
-    local percent = self.fraction and self.kind ~= "warn"
-            and string.format("%d%%", math.floor(self.fraction * 100 + 0.5)) or nil
+    local fraction = self.fraction
+    local estimated = self.kind == "saving" and not fraction
+    if self.kind == "saving" then fraction = self.shown or 0 end
+    local percent = fraction and self.kind ~= "warn" and not estimated
+            and string.format("%d%%", math.floor(fraction * 100 + 0.5)) or nil
     local textW = barW - (percent and 50 or 0)
     local textY = math.floor((barY - FONT_HGT_SMALL) / 2)
     self:drawText(fitText(self.label or "", textW), left, textY, 1, 1, 1, 1, UIFont.Small)
@@ -184,8 +241,8 @@ function SaveSlotsHud:prerender()
         self:drawTextRight(percent, self.width - PAD, textY, 0.8, 0.8, 0.8, 1, UIFont.Small)
     end
     self:drawRect(left, barY, barW, HUD_BAR_HGT, 0.5, 0.2, 0.2, 0.2)
-    if self.fraction then
-        local w = math.max(0, math.min(1, self.fraction)) * barW
+    if fraction then
+        local w = math.max(0, math.min(1, fraction)) * barW
         self:drawRect(left, barY, w, HUD_BAR_HGT, 1, c[1], c[2], c[3])
     else
         -- No known progress: a block that slides along the bar.
@@ -204,7 +261,28 @@ local hud = nil
 --- Shows the bar. kind: "warn", "saving", "done" or "error".
 --- fraction: 0 to 1, or nil when the progress is not known.
 --- holdMs: hide itself after this long (nil: stays until replaced or hidden).
+-- Old style (before 1.6): text above the character's head instead of the bar.
+-- "Saving" is said once per save, the Auto Backup countdown at 30 and 10 seconds.
+local headSaid = nil
+local function headShow(kind, label)
+    local player = getPlayer()
+    if not player then return end
+    local key = kind
+    if kind == "warn" then
+        local secs = tonumber(label and label:match("(%d+)")) or 0
+        if secs ~= 30 and secs ~= 10 then return end
+        key = "warn" .. secs
+    end
+    if key == headSaid and kind ~= "done" and kind ~= "error" then return end
+    headSaid = key
+    say(player, label or "", kind ~= "error" and kind ~= "warn")
+end
+
 local function hudShow(kind, label, fraction, holdMs)
+    if headOption:getValue() then
+        headShow(kind, label)
+        return
+    end
     if not hud then
         hud = SaveSlotsHud:new()
         hud:initialise()
@@ -221,6 +299,17 @@ local function hudShow(kind, label, fraction, holdMs)
         hud:setX(math.floor((sw - hud.width) / 2))
         hud:setY(sh - hud.height - 110)
     end
+    -- A save that is over waits until the bar has filled, so the filling can be seen.
+    if kind == "done" and hud.kind == "saving" and (hud.shown or 0) < 1 then
+        hud.finishing = { kind = kind, label = label, fraction = fraction, holdMs = holdMs }
+        return
+    end
+    -- A new save starts with an empty bar.
+    if kind == "saving" and (hud.kind ~= "saving" or hud.finishing) then
+        hud.shown = 0
+        hud.since = 0
+    end
+    hud.finishing = nil
     hud.kind, hud.label, hud.fraction = kind, label, fraction
     hud.hideAt = holdMs and (getTimestampMs() + holdMs) or nil
     hud:setVisible(true)
@@ -228,7 +317,11 @@ end
 
 --- Hides the bar, but only if it is showing this kind (not a newer message).
 local function hudHide(kind)
+    if kind == nil or kind == headSaid or (kind == "warn" and headSaid and headSaid:sub(1, 4) == "warn") then
+        headSaid = nil
+    end
     if hud and hud.kind and (kind == nil or hud.kind == kind) then
+        hud.finishing = nil
         hud.kind = nil
         hud:setVisible(false)
     end
@@ -694,6 +787,116 @@ local function onFETick()
 end
 Events.OnFETick.Add(onFETick)
 
+-- Once, at the main menu: a note that smooth saving is now on, and where to turn it
+-- off. Remembered in Zomboid\Lua\SaveSlots_Notice.txt so it is not shown again.
+local NOTICE_FILE = "SaveSlots_Notice.txt"
+local NOTICE_ID = "smooth-1.6.0"
+local noticeTicks = 0
+local noticeDone = false
+
+local function noticeSeen()
+    local reader = getFileReader(NOTICE_FILE, false)
+    if not reader then return false end
+    local line = reader:readLine()
+    reader:close()
+    return line == NOTICE_ID
+end
+
+-- Our own panel, not ISModalRichText: UI mods that restyle ISModalRichText (NeatUI)
+-- drew its OK button somewhere else, and the notice could not be closed.
+local SaveSlotsNotice = ISPanelJoypad:derive("SaveSlotsNotice")
+
+function SaveSlotsNotice:new(x, y, w, h)
+    local o = ISPanelJoypad.new(self, x, y, w, h)
+    o.backgroundColor = { r = 0, g = 0, b = 0, a = 0.9 }
+    o.borderColor = { r = 0.4, g = 0.4, b = 0.4, a = 1 }
+    return o
+end
+
+function SaveSlotsNotice:createChildren()
+    ISPanelJoypad.createChildren(self)
+    local pad = 12
+    local rowHgt = math.max(25, FONT_HGT_SMALL + 6)
+    self.body = ISRichTextPanel:new(2, 2, self.width - 4, 100)
+    self.body.marginRight = self.body.marginLeft
+    self.body:initialise()
+    self.body.background = false
+    self.body.autosetheight = true
+    self.body.text = getText("UI_SaveSlots_NoticeSmooth")
+    self:addChild(self.body)
+    self.body:paginate()
+    -- The tick box at the bottom left, OK at the bottom right, on one row,
+    -- with a little room between the text and that row.
+    local y = 2 + self.body:getHeight() + 18
+    self.dontShow = ISTickBox:new(pad, y, 200, rowHgt, "", nil, nil)
+    self.dontShow:initialise()
+    self.dontShow:addOption(getText("UI_SaveSlots_NoticeDontShow"))
+    self.dontShow:setWidthToFit()
+    self:addChild(self.dontShow)
+    self.dontShow:setY(y + math.floor((rowHgt - self.dontShow:getHeight()) / 2))
+    self.ok = ISButton:new(self.width - 100 - pad, y, 100, rowHgt, getText("UI_Ok"), self, SaveSlotsNotice.onOk)
+    self.ok:initialise()
+    self.ok:instantiate()
+    self.ok:enableAcceptColor()
+    self:addChild(self.ok)
+    self:setHeight(y + rowHgt + 10)
+end
+
+function SaveSlotsNotice:prerender()
+    self:drawRect(0, 0, self.width, self.height, self.backgroundColor.a,
+        self.backgroundColor.r, self.backgroundColor.g, self.backgroundColor.b)
+    self:drawRectBorder(0, 0, self.width, self.height, self.borderColor.a,
+        self.borderColor.r, self.borderColor.g, self.borderColor.b)
+end
+
+function SaveSlotsNotice:onMouseDown(x, y)
+    return true
+end
+
+function SaveSlotsNotice:update()
+    ISPanelJoypad.update(self)
+    self:bringToTop()
+end
+
+-- Shown at every start until "Don't show again" is ticked and OK is clicked.
+function SaveSlotsNotice:onOk()
+    if self.dontShow:isSelected(1) then
+        local writer = getFileWriter(NOTICE_FILE, true, false)
+        if writer then
+            writer:write(NOTICE_ID)
+            writer:close()
+        end
+    end
+    self:setVisible(false)
+    self:removeFromUIManager()
+end
+
+function SaveSlotsNotice:onGainJoypadFocus(joypadData)
+    ISPanelJoypad.onGainJoypadFocus(self, joypadData)
+    self:setISButtonForA(self.ok)
+end
+
+local function onNoticeTick()
+    if noticeDone then return end
+    local ms = MainScreen and MainScreen.instance
+    if not (ms and not ms.inGame and ms:isVisible()) then return end
+    -- After the main menu is built and a save picked in game had its chance to load.
+    noticeTicks = noticeTicks + 1
+    if noticeTicks < 45 or pendingArmed then return end
+    noticeDone = true
+    Events.OnFETick.Remove(onNoticeTick)
+    if noticeSeen() then return end
+    local sw, sh = getCore():getScreenWidth(), getCore():getScreenHeight()
+    local w = math.min(620, sw - 40)
+    local notice = SaveSlotsNotice:new(math.floor((sw - w) / 2), 0, w, 300)
+    notice:initialise()
+    notice:instantiate()
+    notice:setY(math.max(20, math.floor((sh - notice:getHeight()) / 2)))
+    notice:addToUIManager()
+    notice:setAlwaysOnTop(true)
+end
+Events.OnFETick.Add(onNoticeTick)
+
 -- Every way of opening a save (Load Game, Continue, the Load button) goes
 -- through MainScreen.continueLatestSave. A slot is never opened itself: it is
 -- copied into the main world first and played there, so the game never saves
@@ -802,7 +1005,7 @@ local function onPlayerUpdate(player)
     local asleep = player:isAsleep()
     local fellAsleep = wasAsleep == false and asleep
     wasAsleep = asleep
-    if not fellAsleep or not sleepOption:getValue() or player:isDead() then return end
+    if not fellAsleep or not (sleepOption:getValue() or sleepOnly()) or player:isDead() then return end
     -- Outside the player update, like the Esc menu item.
     local function once()
         Events.OnTick.Remove(once)
@@ -819,6 +1022,7 @@ Events.OnPlayerUpdate.Add(onPlayerUpdate)
 ----------------------------------------------------------------------------
 
 local function backupIntervalMs()
+    if sleepOnly() then return 0 end
     local minutes = BACKUP_MINUTES[backupOption:getValue()] or 0
     return minutes * 60000
 end
@@ -1416,7 +1620,7 @@ end
 ----------------------------------------------------------------------------
 
 local function onKeyPressed(key)
-    if key ~= keyOption:getValue() or key == 0 then return end
+    if key ~= keyOption:getValue() or key == 0 or sleepOnly() then return end
     -- Works while paused too, but not behind the Esc menu.
     if MainScreen and MainScreen.instance and MainScreen.instance:isVisible() then return end
     if SaveSlots.dialog then
@@ -1449,7 +1653,7 @@ end
 
 local function addSaveAsMenuItem(screen)
     local optionsLabel = screen.optionsOption
-    if not (screen.inGame and optionsLabel and screen.bottomPanel) then return end
+    if not (screen.inGame and optionsLabel and screen.bottomPanel) or sleepOnly() then return end
     if not (javaReady() and SaveSlotsJava.isAvailable()) then return end
 
     local insertY = optionsLabel:getBottom()

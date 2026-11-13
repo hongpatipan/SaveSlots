@@ -1,0 +1,9 @@
+VERSION = 1,
+
+option SaveSlots.SleepSaveOnly
+{
+    type = boolean,
+    default = false,
+    page = SaveSlots,
+    translation = SaveSlots_SleepSaveOnly,
+}

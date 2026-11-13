@@ -1,0 +1,5 @@
+{
+    "Sandbox_SaveSlots": "Save Slots",
+    "Sandbox_SaveSlots_SleepSaveOnly": "Sleep Save only",
+    "Sandbox_SaveSlots_SleepSaveOnly_tooltip": "The only save you can go back to is made when your character falls asleep (the \"Sleep Save\" slot). Save As, the F6 window and Auto Backup are turned off in this world. Load the Sleep Save from Load Game in the main menu. The game itself still saves your main world as usual."
+}

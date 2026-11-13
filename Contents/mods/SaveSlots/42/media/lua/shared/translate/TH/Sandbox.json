@@ -1,0 +1,5 @@
+{
+    "Sandbox_SaveSlots": "Save Slots",
+    "Sandbox_SaveSlots_SleepSaveOnly": "เซฟได้ตอนนอนเท่านั้น",
+    "Sandbox_SaveSlots_SleepSaveOnly_tooltip": "จุดเซฟที่ย้อนกลับได้มีแค่ตอนตัวละครหลับ (ช่อง \"Sleep Save\") ปิด SAVE AS..., หน้าต่าง F6 และสำรองอัตโนมัติในโลกนี้ โหลด Sleep Save ได้จาก Load Game ที่เมนูหลัก ตัวเกมเองยังเซฟโลกหลักตามปกติ"
+}
